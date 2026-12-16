@@ -7,6 +7,7 @@ import asyncio
 import getpass
 import json
 import math
+import re
 import shutil
 import subprocess
 import sys
@@ -16,11 +17,15 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryFile
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
+from opencc import OpenCC
+
+from examples.adult_filter import should_skip_tweet
 
 from twikit import Client, Forbidden, TooManyRequests, Tweet, TwitterException, Unauthorized
 from twikit.media import AnimatedGif, Photo, Video
@@ -218,16 +223,31 @@ async def crawl(
     on_status: Callable[[str], None] | None = None,
 ) -> int:
     seen_tweets = set()
+    filtered = set()
+    filter_adult = getattr(args, 'filter_zh_adult', False)
     seen_cursors = set()
     failed_downloads = 0
     media_only = getattr(args, 'media_only', False)
     query = f'({args.query}) filter:media' if media_only else args.query
-    pacer = SearchPacer(args.cookies, args.interval, on_status)
+    narrowed = False
+    tried_priority = False
+    resume = None
+
+    def progress(message: str) -> None:
+        if on_status:
+            mode = '优先搜索无外链或带媒体的推文 · ' if narrowed else ''
+            on_status(f'已保存 {len(seen_tweets)} 条 · 已过滤 {len(filtered)} 条 · {mode}{message}')
+
+    pacer = SearchPacer(args.cookies, args.interval, progress if on_status else None)
     result = await pacer.request(lambda: client.search_tweet(query, 'Latest', count=min(args.limit, 20)))
     args.output.mkdir(parents=True, exist_ok=True)
     while True:
+        before = len(filtered)
         for tweet in result:
-            if tweet.id in seen_tweets:
+            if tweet.id in seen_tweets or tweet.id in filtered:
+                continue
+            if filter_adult and should_skip_tweet(tweet):
+                filtered.add(tweet.id)
                 continue
             record = await save_tweet(http, tweet, args.output, media_only=media_only)
             if record is None:
@@ -239,10 +259,30 @@ async def crawl(
             if len(seen_tweets) == args.limit:
                 break
         cursor = result.next_cursor
-        if len(seen_tweets) == args.limit or not cursor or cursor in seen_cursors:
+        if len(seen_tweets) == args.limit:
             break
+        # A page of link spam can bury genuine posts deep in Latest.
+        # Keep the original cursor so ordinary linked posts remain reachable.
+        if (not seen_tweets and not tried_priority and not media_only and len(filtered) > before
+                and 'filter:links' not in query.lower() and 'filter:media' not in query.lower()):
+            tried_priority = narrowed = True
+            resume = result.next if cursor else None
+            seen_cursors.clear()
+            priority = f'({query}) (-filter:links OR filter:media)'
+            result = await pacer.request(lambda: client.search_tweet(priority, 'Latest', count=min(args.limit, 20)))
+            continue
+        if not cursor or cursor in seen_cursors:
+            if resume is None:
+                break
+            narrowed = False
+            result = await pacer.request(resume)
+            resume = None
+            seen_cursors.clear()
+            continue
         seen_cursors.add(cursor)
         result = await pacer.request(result.next)
+    if filter_adult:
+        print(f'Filtered {len(filtered)} link-only posts or suspected adult/gambling posts.')
     print(f'Saved {len(seen_tweets)} posts to {args.output}. Failed media downloads: {failed_downloads}.')
     return int(bool(failed_downloads))
 
@@ -310,10 +350,29 @@ async def run(args: argparse.Namespace, on_post: Callable[[dict], None] | None =
         return await crawl(client, media_http, args, on_post, on_status)
 
 
+@lru_cache(maxsize=2)
+def _converter(mode: str) -> OpenCC:
+    return OpenCC(mode)
+
+
+def _expand_term(match: re.Match) -> str:
+    term = match.group()
+    if not re.search(r'[\u3400-\u9fff]', term) or term.startswith(('-', '@')) or ':' in term:
+        return term
+    simplified = _converter('t2s').convert(term)
+    traditional = _converter('s2t').convert(simplified)
+    # Both 臺灣 and 台灣 are common in posts.
+    variants = dict.fromkeys((term, simplified, traditional, traditional.replace('臺', '台')))
+    return '(' + ' OR '.join(variants) + ')' if len(variants) > 1 else term
+
+
 def search_query(keywords: list[str]) -> str:
-    if len(keywords) == 1:
-        return keywords[0]
-    return ' OR '.join(f'({keyword})' for keyword in keywords)
+    # Keep quoted phrases together and leave X operators and exclusions intact.
+    queries = [re.sub(r'(?:[^\s()"]*:"[^"]*"|-?"[^"]*"|[^\s()"]+)', _expand_term, keyword)
+               for keyword in keywords]
+    if len(queries) == 1:
+        return queries[0]
+    return ' OR '.join(f'({query})' for query in queries)
 
 
 def main() -> int:
@@ -327,6 +386,8 @@ def main() -> int:
     parser.add_argument('--interval', type=int, default=DEFAULT_INTERVAL,
                         help='Minimum seconds between search requests (default: %(default)s)')
     parser.add_argument('--media-only', action='store_true', help='Save images, videos and a media index')
+    parser.add_argument('--filter-zh-adult', action='store_true',
+                        help='Skip link-only posts without media, Chinese adult posts and gambling ads')
     parser.add_argument('--cookies', type=Path, default=Path('cookies.json'), help='Twikit cookie file')
     parser.add_argument('--login', action='store_true', help='Sign in interactively and save cookies')
     args = parser.parse_args()

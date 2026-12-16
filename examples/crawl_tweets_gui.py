@@ -139,6 +139,10 @@ class CrawlerWindow:
         self.media_checkbox = ttk.Checkbutton(options, text='仅图片和视频', variable=self.media_only,
                                              style='Search.TCheckbutton')
         self.media_checkbox.pack(side='left')
+        self.filter_zh_adult = tk.BooleanVar(value=False)
+        self.adult_checkbox = ttk.Checkbutton(options, text='过滤纯链接、色情和赌博推文',
+                                              variable=self.filter_zh_adult, style='Search.TCheckbutton')
+        self.adult_checkbox.pack(side='left', padx=(20, 0))
         tk.Label(options, text='搜索间隔（秒）', background=SURFACE, foreground=INK).pack(
             side='left', padx=(24, 4))
         self.interval = tk.StringVar(value=str(DEFAULT_INTERVAL))
@@ -339,10 +343,12 @@ class CrawlerWindow:
         self.start_button.configure(state='disabled')
         self.stop_button.configure(state='normal')
         self.media_checkbox.configure(state='disabled')
+        self.adult_checkbox.configure(state='disabled')
         self.interval_box.configure(state='disabled')
         self.stop_event = Event()
         args = Namespace(query=search_query(terms), limit=limit, output=self.output, interval=interval,
-                         cookies=self.cookies, login=False, media_only=self.media_only.get())
+                         cookies=self.cookies, login=False, media_only=self.media_only.get(),
+                         filter_zh_adult=self.filter_zh_adult.get())
         Thread(target=self.collect, args=(args, self.stop_event)).start()
 
     def collect(self, args: Namespace, stop_event: Event) -> None:
@@ -387,6 +393,7 @@ class CrawlerWindow:
                     self.start_button.configure(state='normal')
                     self.stop_button.configure(state='disabled')
                     self.media_checkbox.configure(state='normal')
+                    self.adult_checkbox.configure(state='normal')
                     self.interval_box.configure(state='normal')
                     self.status.set(f'{payload} · 本次保存 {len(self.posts)} 条')
         except Empty:
